@@ -264,17 +264,44 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
         measurements.delete(key);
         failures.delete(key);
       }
+    const sharedSourceProviders = new Map(
+      [...inventories.values()]
+        .filter(
+          (source) =>
+            source.label !== null ||
+            source.resources.some((resource) => resource.scope.kind === "shared"),
+        )
+        .map((source) => [
+          `source:${source.pluginId}`,
+          new Set(
+            source.resources
+              .filter((resource) => resource.scope.kind === "shared")
+              .map((resource) => resource.providerId),
+          ),
+        ]),
+    );
+    const machineIdsOf = (
+      source: SourceResult,
+      resource: UsageResourceList["resources"][number],
+    ): string[] =>
+      resource.scope.kind === "shared"
+        ? [`source:${source.pluginId}`]
+        : [
+            resource.scope.hostId,
+            ...[...sharedSourceProviders]
+              .filter(([, providerIds]) => !providerIds.has(resource.providerId))
+              .map(([machineId]) => machineId),
+          ];
     const selected = [...inventories.values()].flatMap((source) =>
       source.resources
         .filter((resource) => {
-          const machineId =
-            resource.scope.kind === "shared"
-              ? `source:${source.pluginId}`
-              : resource.scope.hostId;
+          const requestedMachineIds = request.machineIds;
           return (
             request.providerIds.includes(resource.providerId) &&
-            (request.machineIds === null ||
-              request.machineIds.includes(machineId)) &&
+            (requestedMachineIds === null ||
+              machineIdsOf(source, resource).some((machineId) =>
+                requestedMachineIds.includes(machineId),
+              )) &&
             (resource.scope.kind === "shared" ||
               hosts.some(
                 (host) =>
@@ -333,13 +360,9 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
           providers: [],
           error: source.error,
         });
-      for (const resource of source.resources) {
-        const machineId =
-          resource.scope.kind === "shared"
-            ? `source:${source.pluginId}`
-            : resource.scope.hostId;
-        candidates.push({ source, resource, machineId });
-      }
+      for (const resource of source.resources)
+        for (const machineId of machineIdsOf(source, resource))
+          candidates.push({ source, resource, machineId });
     }
     for (const machine of machines) {
       const visible = selectUsageResources(

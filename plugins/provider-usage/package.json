@@ -1,5 +1,5 @@
 {
-  "name": "bb-plugin-bb--provider-usage",
+  "name": "bb-plugin-provider-usage-unpooled",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -9,7 +9,7 @@
     "bbPluginSdk": ">=0.4.90"
   },
   "bb": {
-    "name": "Provider usage",
+    "name": "Provider usage (fork)",
     "description": "View provider usage in plugin settings and an optional sidebar footer card.",
     "branding": {
       "icon": "ChartColumn"
