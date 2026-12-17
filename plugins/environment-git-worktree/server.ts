@@ -249,7 +249,10 @@ export default async function worktreePlugin(bb: BbPluginApi): Promise<void> {
   const reports = new Map<string, PluginEnvironmentProviderProgress>();
   const createLimiter = createPerHostCreateLimiter();
   const pools = await createWarmPools({ bb, host });
-  bb.onDispose(() => pools.dispose());
+  bb.onDispose(() => {
+    pools.dispose();
+    createLimiter.dispose();
+  });
 
   host.experimental_onSignal("progress", (event) => {
     const report = reports.get(event.payload.operationId);

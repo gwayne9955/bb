@@ -119,8 +119,12 @@ export async function createFolderWorktrees(args: {
     seen.set(repository.commonDir, folder.sourcePath);
   }
 
-  const attempts = await Promise.allSettled(
-    args.folders.map(async (folder) => {
+  const createdFolders: {
+    createArgs: CreateWorktreeArgs;
+    created: Awaited<ReturnType<typeof createWorktree>>;
+  }[] = [];
+  try {
+    for (const folder of args.folders) {
       try {
         const createArgs: CreateWorktreeArgs = {
           sourcePath: folder.sourcePath,
@@ -140,7 +144,7 @@ export async function createFolderWorktrees(args: {
           signal: args.signal,
         };
         const created = await createWorktree(createArgs);
-        return { createArgs, created };
+        createdFolders.push({ createArgs, created });
       } catch (error) {
         if (args.signal?.aborted || isProvisionAbortError(error)) throw error;
         throw new WorkspaceError(
@@ -149,32 +153,20 @@ export async function createFolderWorktrees(args: {
           { cause: error },
         );
       }
-    }),
-  );
-  const failure = attempts.find(
-    (attempt): attempt is PromiseRejectedResult =>
-      attempt.status === "rejected",
-  );
-  if (failure === undefined) {
-    return attempts.flatMap((attempt) =>
-      attempt.status === "fulfilled"
-        ? [
-            {
-              sourcePath: attempt.value.createArgs.sourcePath,
-              path: attempt.value.created.path,
-              baseBranch: attempt.value.createArgs.baseBranch?.ref ?? null,
-              ownsBranch: attempt.value.created.ownsBranch,
-            },
-          ]
-        : [],
-    );
+    }
+  } catch (error) {
+    for (const entry of createdFolders) {
+      await abandonCreateTarget(
+        { ...entry.createArgs, signal: undefined },
+        entry.created.ownsBranch,
+      ).catch(() => undefined);
+    }
+    throw error;
   }
-  for (const attempt of attempts) {
-    if (attempt.status !== "fulfilled") continue;
-    await abandonCreateTarget(
-      { ...attempt.value.createArgs, signal: undefined },
-      attempt.value.created.ownsBranch,
-    ).catch(() => undefined);
-  }
-  throw failure.reason;
+  return createdFolders.map(({ createArgs, created }) => ({
+    sourcePath: createArgs.sourcePath,
+    path: created.path,
+    baseBranch: createArgs.baseBranch?.ref ?? null,
+    ownsBranch: created.ownsBranch,
+  }));
 }

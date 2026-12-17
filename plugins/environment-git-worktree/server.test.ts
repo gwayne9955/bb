@@ -966,7 +966,7 @@ describe("per-host create concurrency", () => {
     expect(peakByHost.get("host-b")).toBe(3);
   });
 
-  it("cancels queued creates immediately without sending host RPCs and preserves deadlines", async () => {
+  it("cancels queued creates immediately without sending host RPCs", async () => {
     const gates = new Map<string, Deferred<unknown>>();
     const startedKeys: string[] = [];
     const fixture = await setup(async (call) => {
@@ -1011,6 +1011,7 @@ describe("per-host create concurrency", () => {
       contextFor(fixture.context, { pathKey: "q_keep" }),
     );
 
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(startedKeys).toEqual(["s1", "s2", "s3"]);
     queuedAbort.abort(new Error("cancelled while waiting"));
     await expect(cancelledQueued).rejects.toThrow("cancelled while waiting");
@@ -1040,6 +1041,105 @@ describe("per-host create concurrency", () => {
       ),
     ).toBe(true);
     expect(startedKeys).toEqual(["s1", "s2", "s3", "q_keep"]);
+  });
+
+  it("does not consume the host RPC deadline while queued and rejects queued creates on dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      const gates = new Map<string, Deferred<unknown>>();
+      const createCalls: { pathKey: string; timeoutMs: number | undefined }[] =
+        [];
+      const fixture = await setup(async (call) => {
+        if (call.method === "create") {
+          const input = worktreeHostContract.create.input.parse(call.input);
+          createCalls.push({
+            pathKey: input.pathKey,
+            timeoutMs: call.timeoutMs,
+          });
+          const gate = deferred<unknown>();
+          gates.set(input.pathKey, gate);
+          return gate.promise;
+        }
+        if (call.method === "nameBranch") return { status: "named" };
+        throw new Error(`unexpected host method ${call.method}`);
+      });
+
+      const active = ["d1", "d2", "d3"].map((pathKey) =>
+        fixture.provider.create(contextFor(fixture.context, { pathKey })),
+      );
+      await vi.waitFor(() => {
+        expect(gates.size).toBe(3);
+      });
+
+      const queuedForDeadline = fixture.provider.create(
+        contextFor(fixture.context, { pathKey: "d4" }),
+      );
+      const queuedForDispose = fixture.provider.create(
+        contextFor(fixture.context, { pathKey: "d5" }),
+      );
+
+      await vi.advanceTimersByTimeAsync(16 * 60 * 1000);
+      expect(createCalls.map((call) => call.pathKey)).toEqual([
+        "d1",
+        "d2",
+        "d3",
+      ]);
+
+      gates.get("d1")?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-d1`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+      await vi.waitFor(() => {
+        expect(gates.has("d4")).toBe(true);
+      });
+      expect(createCalls.at(-1)).toEqual({
+        pathKey: "d4",
+        timeoutMs: 15 * 60 * 1000,
+      });
+
+      gates.get("d4")?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-d4`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+      await expect(queuedForDeadline).resolves.toMatchObject({
+        status: "created",
+        path: `${WORKTREE_PATH}-d4`,
+      });
+      await expect(active[0]).resolves.toMatchObject({
+        status: "created",
+        path: `${WORKTREE_PATH}-d1`,
+      });
+
+      const queuedOnDispose = fixture.provider.create(
+        contextFor(fixture.context, { pathKey: "d6" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await fixture.harness.lifecycle.dispose();
+      await expect(queuedOnDispose).rejects.toThrow("disposed");
+
+      for (const key of ["d2", "d3", "d5"]) {
+        gates.get(key)?.resolve({
+          status: "created",
+          path: `${WORKTREE_PATH}-${key}`,
+          baseBranch: "main",
+          ownsBranch: false,
+        });
+      }
+      await Promise.allSettled([active[1], active[2], queuedForDispose]);
+      expect(createCalls.map((call) => call.pathKey)).toEqual([
+        "d1",
+        "d2",
+        "d3",
+        "d4",
+        "d5",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("releases slots after terminal failures and thrown host errors", async () => {
