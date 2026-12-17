@@ -70,6 +70,7 @@ async function setup(args: {
   offBase?: string[];
   branches?: Record<string, string>;
   restore?: (call: ExperimentalFakeHostRpcCall) => unknown;
+  onCreate?: (call: ExperimentalFakeHostRpcCall) => Promise<unknown> | unknown;
   heldBy?: Record<string, string>;
   projectLookups?: (call: number) => void;
   refuseAdopt?: string[];
@@ -138,12 +139,14 @@ async function setup(args: {
       if (call.method === "restorePoolMember")
         return args.restore?.(call) ?? { status: "restored" };
       if (call.method === "create")
-        return {
-          status: "created",
-          path: "/worktrees/cold/bb",
-          baseBranch: "origin/main",
-          ownsBranch: true,
-        };
+        return (
+          args.onCreate?.(call) ?? {
+            status: "created",
+            path: "/worktrees/cold/bb",
+            baseBranch: "origin/main",
+            ownsBranch: true,
+          }
+        );
       if (call.method === "nameBranch") return { status: "named" };
       if (call.method === "createFolders")
         return {
@@ -1184,6 +1187,50 @@ describe("warm worktree reconcile", () => {
         size: 2,
       }),
     ).rejects.toThrow("has no checkout on machine host_other");
+    await fixture.harness.lifecycle.dispose();
+  });
+
+  it("hands off a ready warm worktree without waiting behind saturated cold creates on the same host", async () => {
+    const gates: Array<(value: unknown) => void> = [];
+    const fixture = await setup({
+      members: [READY],
+      size: 1,
+      onCreate: () =>
+        new Promise((resolve) => {
+          gates.push(resolve);
+        }),
+    });
+    const coldCreates = [1, 2, 3].map((index) =>
+      fixture.provider.create({
+        ...fixture.context(`env_cold_${index}`, `cold-${index}`),
+        inputs: { branch: { kind: "named", name: "release" }, folders: [] },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(gates).toHaveLength(3);
+    });
+
+    const warmResult = await fixture.provider.create(
+      fixture.context("env_warm_now", "warm-feature"),
+    );
+    expect(warmResult).toMatchObject({
+      status: "created",
+      path: READY.path,
+    });
+
+    for (const resolve of gates) {
+      resolve({
+        status: "created",
+        path: "/worktrees/cold/bb",
+        baseBranch: "origin/main",
+        ownsBranch: true,
+      });
+    }
+    expect(
+      (await Promise.all(coldCreates)).every(
+        (result) => result.status === "created",
+      ),
+    ).toBe(true);
     await fixture.harness.lifecycle.dispose();
   });
 });

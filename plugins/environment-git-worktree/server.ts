@@ -24,6 +24,7 @@ import {
   type WorktreeBaseBranch,
 } from "./contract.js";
 import { GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
+import { createPerHostCreateLimiter } from "./create-concurrency.js";
 import {
   createWarmPools,
   warmPoolStatusSchema,
@@ -246,6 +247,7 @@ export default async function worktreePlugin(bb: BbPluginApi): Promise<void> {
     experimental_signals: worktreeHostSignals,
   });
   const reports = new Map<string, PluginEnvironmentProviderProgress>();
+  const createLimiter = createPerHostCreateLimiter();
   const pools = await createWarmPools({ bb, host });
   bb.onDispose(() => pools.dispose());
 
@@ -677,26 +679,42 @@ export default async function worktreePlugin(bb: BbPluginApi): Promise<void> {
           );
         }
       }
-      const created = await createManagedWorktree(context, {
-        branchName: null,
-        baseBranch: inputs.branch,
-        branchMode: "reset",
+      const createdWorktrees = await createLimiter.run(
+        context.host.id,
+        context.signal,
+        async () => {
+          const created = await createManagedWorktree(context, {
+            branchName: null,
+            baseBranch: inputs.branch,
+            branchMode: "reset",
+          });
+          if (created.status === "failed") return created;
+          const folders = await createFolderWorktrees(context, {
+            path: created.path,
+            folders: branched.folders,
+            branchName: null,
+            branchMode: "reset",
+          });
+          if (folders.status === "failed") {
+            await removeEnvironmentWorktrees(context, created.path, null, []);
+            return folders;
+          }
+          return {
+            status: "created" as const,
+            created,
+            folders: folders.folders,
+          };
+        },
+      );
+      if (createdWorktrees.status === "failed") return createdWorktrees;
+      await context.setup(createdWorktrees.created.path, {
+        folders: createdWorktrees.folders.map((folder) => folder.path),
       });
-      if (created.status === "failed") return created;
-      const folders = await createFolderWorktrees(context, {
-        path: created.path,
-        folders: branched.folders,
-        branchName: null,
-        branchMode: "reset",
-      });
-      if (folders.status === "failed") {
-        await removeEnvironmentWorktrees(context, created.path, null, []);
-        return folders;
-      }
-      await context.setup(created.path, {
-        folders: folders.folders.map((folder) => folder.path),
-      });
-      return nameManagedWorktree(context, created, folders.folders);
+      return nameManagedWorktree(
+        context,
+        createdWorktrees.created,
+        createdWorktrees.folders,
+      );
     },
     async restore(context) {
       const inputs = worktreeInputsSchema.parse(context.inputs);
@@ -711,51 +729,70 @@ export default async function worktreePlugin(bb: BbPluginApi): Promise<void> {
             "The removed worktree had no branch checked out, so there is no branch to restore it on.",
         };
       }
-      const created = await createManagedWorktree(context, {
-        branchName,
-        baseBranch: inputs.branch,
-        branchMode: "reuse-existing",
-      });
-      if (created.status === "failed") return created;
-      const resource = parseWorktreeResource(created.resource ?? null);
-      const ownedBranch =
-        resource !== null && "ownedBranch" in resource
-          ? resource.ownedBranch
-          : null;
-      const matched = await matchProjectFolders({ ...context, inputs });
-      for (const folder of matched.unknown) {
-        context.report.step(
-          `Skipped ${folder}: it is no longer one of this project's folders`,
-        );
-      }
-      const folders = await createFolderWorktrees(context, {
-        path: created.path,
-        folders: matched.folders,
-        branchName,
-        branchMode: "reuse-existing",
-      });
-      if (folders.status === "failed") {
-        await removeEnvironmentWorktrees(
-          context,
-          created.path,
-          ownedBranch,
-          [],
-        );
-        return folders;
-      }
-      await context.setup(created.path, {
-        folders: folders.folders.map((folder) => folder.path),
+      const restoredWorktrees = await createLimiter.run(
+        context.host.id,
+        context.signal,
+        async () => {
+          const created = await createManagedWorktree(context, {
+            branchName,
+            baseBranch: inputs.branch,
+            branchMode: "reuse-existing",
+          });
+          if (created.status === "failed") return created;
+          const resource = parseWorktreeResource(created.resource ?? null);
+          const ownedBranch =
+            resource !== null && "ownedBranch" in resource
+              ? resource.ownedBranch
+              : null;
+          const matched = await matchProjectFolders({ ...context, inputs });
+          for (const folder of matched.unknown) {
+            context.report.step(
+              `Skipped ${folder}: it is no longer one of this project's folders`,
+            );
+          }
+          const folders = await createFolderWorktrees(context, {
+            path: created.path,
+            folders: matched.folders,
+            branchName,
+            branchMode: "reuse-existing",
+          });
+          if (folders.status === "failed") {
+            await removeEnvironmentWorktrees(
+              context,
+              created.path,
+              ownedBranch,
+              [],
+            );
+            return folders;
+          }
+          return {
+            status: "created" as const,
+            created,
+            ownedBranch,
+            folders: folders.folders,
+          };
+        },
+      );
+      if (restoredWorktrees.status === "failed") return restoredWorktrees;
+      await context.setup(restoredWorktrees.created.path, {
+        folders: restoredWorktrees.folders.map((folder) => folder.path),
       });
       const folderBranches = folderBranchesOf(
-        folders.folders.filter((folder) => folder.ownsBranch),
+        restoredWorktrees.folders.filter((folder) => folder.ownsBranch),
         branchName,
       );
       return {
-        ...created,
-        ...(ownedBranch === null && folderBranches.length === 0
+        ...restoredWorktrees.created,
+        ...(restoredWorktrees.ownedBranch === null &&
+        folderBranches.length === 0
           ? {}
-          : { resource: { ownedBranch, folderBranches } }),
-        additionalPaths: folderAdditionalPaths(folders.folders),
+          : {
+              resource: {
+                ownedBranch: restoredWorktrees.ownedBranch,
+                folderBranches,
+              },
+            }),
+        additionalPaths: folderAdditionalPaths(restoredWorktrees.folders),
       };
     },
     async remove(context) {

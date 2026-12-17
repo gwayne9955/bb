@@ -14,6 +14,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
 import { worktreeHostContract } from "./contract.js";
+import { DEFAULT_MAX_CONCURRENT_CREATES_PER_HOST } from "./create-concurrency.js";
 import { GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 import plugin, { worktreeInputsSchema } from "./server.js";
 
@@ -795,4 +796,415 @@ describe("default branch label routing", () => {
       }
     },
   );
+});
+
+describe("per-host create concurrency", () => {
+  interface Deferred<T = void> {
+    promise: Promise<T>;
+    resolve(value: T): void;
+    reject(error: unknown): void;
+  }
+
+  function deferred<T = void>(): Deferred<T> {
+    let resolve: (value: T) => void = () => {};
+    let reject: (error: unknown) => void = () => {};
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function contextFor(
+    base: CreateContext,
+    overrides: Partial<CreateContext> & { pathKey: string },
+  ): CreateContext {
+    return {
+      ...base,
+      environment: {
+        ...base.environment,
+        id: `env_${overrides.pathKey}`,
+      },
+      ...overrides,
+    };
+  }
+
+  it("caps a 15-call burst on one host at 3 concurrent creates in FIFO order", async () => {
+    const inFlight = new Map<string, Deferred<unknown>>();
+    const startedOrder: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const fixture = await setup(async (call) => {
+      if (call.method === "create") {
+        const input = worktreeHostContract.create.input.parse(call.input);
+        startedOrder.push(input.pathKey);
+        active += 1;
+        peak = Math.max(peak, active);
+        const gate = deferred<unknown>();
+        inFlight.set(input.pathKey, gate);
+        try {
+          return await gate.promise;
+        } finally {
+          active -= 1;
+          inFlight.delete(input.pathKey);
+        }
+      }
+      if (call.method === "nameBranch") return { status: "named" };
+      if (call.method === "remove") return { status: "removed" };
+      throw new Error(`unexpected host method ${call.method}`);
+    });
+
+    const keys = Array.from({ length: 15 }, (_, index) => `thr_${index + 1}`);
+    const pending = keys.map((pathKey) =>
+      fixture.provider.create(contextFor(fixture.context, { pathKey })),
+    );
+
+    await vi.waitFor(() => {
+      expect(inFlight.size).toBe(DEFAULT_MAX_CONCURRENT_CREATES_PER_HOST);
+    });
+    expect(startedOrder).toEqual(["thr_1", "thr_2", "thr_3"]);
+
+    for (const pathKey of keys) {
+      await vi.waitFor(() => {
+        expect(inFlight.has(pathKey)).toBe(true);
+      });
+      expect(active).toBeLessThanOrEqual(
+        DEFAULT_MAX_CONCURRENT_CREATES_PER_HOST,
+      );
+      inFlight.get(pathKey)?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-${pathKey}`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+    }
+
+    const results = await Promise.all(pending);
+    expect(results.every((result) => result.status === "created")).toBe(true);
+    expect(peak).toBe(DEFAULT_MAX_CONCURRENT_CREATES_PER_HOST);
+    expect(active).toBe(0);
+    expect(startedOrder).toEqual(keys);
+  });
+
+  it("keeps independent hosts unblocked while one host is saturated", async () => {
+    const gates = new Map<string, Deferred<unknown>>();
+    const activeByHost = new Map<string, number>();
+    const peakByHost = new Map<string, number>();
+    let totalActive = 0;
+    let peakTotal = 0;
+
+    const fixture = await setup(async (call) => {
+      if (call.method === "create") {
+        const input = worktreeHostContract.create.input.parse(call.input);
+        const current = (activeByHost.get(call.hostId) ?? 0) + 1;
+        activeByHost.set(call.hostId, current);
+        peakByHost.set(
+          call.hostId,
+          Math.max(peakByHost.get(call.hostId) ?? 0, current),
+        );
+        totalActive += 1;
+        peakTotal = Math.max(peakTotal, totalActive);
+        const gate = deferred<unknown>();
+        gates.set(input.pathKey, gate);
+        try {
+          return await gate.promise;
+        } finally {
+          activeByHost.set(
+            call.hostId,
+            (activeByHost.get(call.hostId) ?? 1) - 1,
+          );
+          totalActive -= 1;
+        }
+      }
+      if (call.method === "nameBranch") return { status: "named" };
+      throw new Error(`unexpected host method ${call.method}`);
+    });
+
+    const hostB = makeHostResponse({ id: "host-b", name: "Second machine" });
+    const hostAKeys = ["a1", "a2", "a3", "a4"];
+    const hostBKeys = ["b1", "b2", "b3"];
+    const pending = [
+      ...hostAKeys.map((pathKey) =>
+        fixture.provider.create(contextFor(fixture.context, { pathKey })),
+      ),
+      ...hostBKeys.map((pathKey) =>
+        fixture.provider.create(
+          contextFor(fixture.context, { pathKey, host: hostB }),
+        ),
+      ),
+    ];
+
+    await vi.waitFor(() => {
+      expect(gates.size).toBe(6);
+    });
+    expect(gates.has("a4")).toBe(false);
+    expect(peakByHost.get(HOST_ID)).toBe(3);
+    expect(peakByHost.get("host-b")).toBe(3);
+    expect(peakTotal).toBe(6);
+
+    for (const key of ["a1", "a2", "a3", "b1", "b2", "b3"]) {
+      gates.get(key)?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-${key}`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+    }
+    await vi.waitFor(() => {
+      expect(gates.has("a4")).toBe(true);
+    });
+    gates.get("a4")?.resolve({
+      status: "created",
+      path: `${WORKTREE_PATH}-a4`,
+      baseBranch: "main",
+      ownsBranch: false,
+    });
+
+    const results = await Promise.all(pending);
+    expect(results.every((result) => result.status === "created")).toBe(true);
+    expect(peakByHost.get(HOST_ID)).toBe(3);
+    expect(peakByHost.get("host-b")).toBe(3);
+  });
+
+  it("cancels queued creates immediately without sending host RPCs and preserves deadlines", async () => {
+    const gates = new Map<string, Deferred<unknown>>();
+    const startedKeys: string[] = [];
+    const fixture = await setup(async (call) => {
+      if (call.method === "create") {
+        const input = worktreeHostContract.create.input.parse(call.input);
+        startedKeys.push(input.pathKey);
+        const gate = deferred<unknown>();
+        gates.set(input.pathKey, gate);
+        return gate.promise;
+      }
+      if (call.method === "nameBranch") return { status: "named" };
+      throw new Error(`unexpected host method ${call.method}`);
+    });
+
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort(new Error("aborted before start"));
+    await expect(
+      fixture.provider.create(
+        contextFor(fixture.context, {
+          pathKey: "pre_aborted",
+          signal: alreadyAborted.signal,
+        }),
+      ),
+    ).rejects.toThrow("aborted before start");
+    expect(startedKeys).toEqual([]);
+
+    const activePending = ["s1", "s2", "s3"].map((pathKey) =>
+      fixture.provider.create(contextFor(fixture.context, { pathKey })),
+    );
+    await vi.waitFor(() => {
+      expect(gates.size).toBe(3);
+    });
+
+    const queuedAbort = new AbortController();
+    const cancelledQueued = fixture.provider.create(
+      contextFor(fixture.context, {
+        pathKey: "q_cancel",
+        signal: queuedAbort.signal,
+      }),
+    );
+    const survivorQueued = fixture.provider.create(
+      contextFor(fixture.context, { pathKey: "q_keep" }),
+    );
+
+    expect(startedKeys).toEqual(["s1", "s2", "s3"]);
+    queuedAbort.abort(new Error("cancelled while waiting"));
+    await expect(cancelledQueued).rejects.toThrow("cancelled while waiting");
+    expect(startedKeys).toEqual(["s1", "s2", "s3"]);
+
+    for (const key of ["s1", "s2", "s3"]) {
+      gates.get(key)?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-${key}`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+    }
+    await vi.waitFor(() => {
+      expect(gates.has("q_keep")).toBe(true);
+    });
+    gates.get("q_keep")?.resolve({
+      status: "created",
+      path: `${WORKTREE_PATH}-q_keep`,
+      baseBranch: "main",
+      ownsBranch: false,
+    });
+
+    expect(
+      (await Promise.all([...activePending, survivorQueued])).every(
+        (result) => result.status === "created",
+      ),
+    ).toBe(true);
+    expect(startedKeys).toEqual(["s1", "s2", "s3", "q_keep"]);
+  });
+
+  it("releases slots after terminal failures and thrown host errors", async () => {
+    const gates = new Map<string, Deferred<unknown>>();
+    const fixture = await setup(async (call) => {
+      if (call.method === "create") {
+        const input = worktreeHostContract.create.input.parse(call.input);
+        const gate = deferred<unknown>();
+        gates.set(input.pathKey, gate);
+        return gate.promise;
+      }
+      if (call.method === "nameBranch") return { status: "named" };
+      throw new Error(`unexpected host method ${call.method}`);
+    });
+
+    const pending = ["f1", "f2", "f3", "f4", "f5"].map((pathKey) =>
+      fixture.provider.create(contextFor(fixture.context, { pathKey })),
+    );
+    await vi.waitFor(() => {
+      expect(gates.size).toBe(3);
+    });
+
+    gates.get("f1")?.resolve({ status: "failed", message: "git failed" });
+    gates.get("f2")?.reject(new Error("transport dropped"));
+
+    await vi.waitFor(() => {
+      expect(gates.has("f4")).toBe(true);
+      expect(gates.has("f5")).toBe(true);
+    });
+
+    for (const key of ["f3", "f4", "f5"]) {
+      gates.get(key)?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-${key}`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+    }
+
+    const results = await Promise.all(pending);
+    expect(results[0]).toEqual({ status: "failed", message: "git failed" });
+    expect(results[1]).toEqual({
+      status: "failed",
+      message: "transport dropped",
+    });
+    expect(
+      results.slice(2).every((result) => result.status === "created"),
+    ).toBe(true);
+  });
+
+  it("does not block existing-worktree adoption, remove, defaultBaseBranch, or branchName behind cold creates, while restore shares the cap", async () => {
+    const gates = new Map<string, Deferred<unknown>>();
+    const branchNameGate = deferred<string>();
+    const fixture = await setup(
+      async (call) => {
+        if (call.method === "create") {
+          const input = worktreeHostContract.create.input.parse(call.input);
+          const gate = deferred<unknown>();
+          gates.set(input.pathKey, gate);
+          return gate.promise;
+        }
+        if (call.method === "resolveExistingWorktree") {
+          return {
+            status: "resolved",
+            path: "/code/bb-existing",
+            branch: "existing",
+          };
+        }
+        if (call.method === "defaultBaseBranch") {
+          return { branch: "origin/main" };
+        }
+        if (call.method === "nameBranch") return { status: "named" };
+        if (call.method === "remove") return { status: "removed" };
+        throw new Error(`unexpected host method ${call.method}`);
+      },
+      {
+        projects: {
+          get: () => ({
+            sources: [
+              {
+                id: "src_1",
+                type: "local_path",
+                hostId: HOST_ID,
+                path: SOURCE_PATH,
+                isDefault: true,
+              },
+            ],
+          }),
+        },
+      },
+    );
+
+    const activeCreates = [
+      fixture.provider.create(
+        contextFor(fixture.context, {
+          pathKey: "c1",
+          branchName: () => branchNameGate.promise,
+        }),
+      ),
+      fixture.provider.create(contextFor(fixture.context, { pathKey: "c2" })),
+      fixture.provider.create(contextFor(fixture.context, { pathKey: "c3" })),
+    ];
+    await vi.waitFor(() => {
+      expect(gates.size).toBe(3);
+    });
+
+    const queuedRestore = fixture.restore({
+      ...restoreContext(fixture.context, "bb/restored"),
+      pathKey: "r4",
+    });
+    expect(gates.has("r4")).toBe(false);
+
+    const adopted = await fixture.provider.create(
+      contextFor(fixture.context, {
+        pathKey: "adopt_now",
+        inputs: { kind: "existing", path: "/code/bb-existing" },
+      }),
+    );
+    expect(adopted).toMatchObject({
+      status: "created",
+      path: "/code/bb-existing",
+      ownsPath: false,
+    });
+
+    expect(
+      await fixture.harness.callRpc("defaultBaseBranch", {
+        projectId: PROJECT_ID,
+        hostId: HOST_ID,
+      }),
+    ).toEqual({ branch: "origin/main" });
+
+    expect(
+      await fixture.provider.remove({
+        environment: null,
+        hostId: HOST_ID,
+        path: WORKTREE_PATH,
+        pathKey: "rm_now",
+        resource: null,
+        attempt: 1,
+        report: fixture.report,
+        signal: fixture.signal,
+      }),
+    ).toEqual({ status: "removed" });
+
+    gates.get("c1")?.resolve({
+      status: "created",
+      path: `${WORKTREE_PATH}-c1`,
+      baseBranch: "main",
+      ownsBranch: false,
+    });
+    await vi.waitFor(() => {
+      expect(gates.has("r4")).toBe(true);
+    });
+
+    branchNameGate.resolve("bb/c1-branch");
+    for (const key of ["c2", "c3", "r4"]) {
+      gates.get(key)?.resolve({
+        status: "created",
+        path: `${WORKTREE_PATH}-${key}`,
+        baseBranch: "main",
+        ownsBranch: false,
+      });
+    }
+
+    const results = await Promise.all([...activeCreates, queuedRestore]);
+    expect(results.every((result) => result.status === "created")).toBe(true);
+  });
 });
